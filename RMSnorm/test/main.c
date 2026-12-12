@@ -16,82 +16,318 @@ static WTB_format WTB;
 static registers_format REG;
 static bf16 golden[N_TOKEN][D_MODEL];
 
-// Doc gia tri
+static int file_exists(const char *path)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    fclose(fp);
+    return 1;
+}
+
+static int is_hex_bf16_token(const char *tok)
+{
+    size_t len = strlen(tok);
+    if (len == 0) return 0;
+
+    if (len > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+        for (size_t i = 2; i < len; i++) {
+            if (!isxdigit((unsigned char)tok[i])) return 0;
+        }
+        return 1;
+    }
+
+    if (len == 4) {
+        for (size_t i = 0; i < 4; i++) {
+            if (!isxdigit((unsigned char)tok[i])) return 0;
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Doc file golden (.txt hex BF16) hoac file weight (hex BF16 / float thap phan).
+ * Tu dong bo qua dong trong va chu thich bat dau bang '//' hoac '#'. */
 static long load_hex(const char *path, bf16 *dst, long max_n)
 {
     FILE *fp = fopen(path, "r");
-    if (!fp) { perror(path); exit(1); }
+    if (!fp) {
+        perror(path);
+        return -1;
+    }
 
     long n = 0;
-    char tok[64];
-    while (n < max_n && fscanf(fp, " %63s", tok) == 1) {
-        size_t len = strlen(tok);
-        if (len > 0 && tok[len - 1] == ',') tok[len - 1] = '\0';
-        if (strchr(tok, '.') || tok[0] == '-') {
-            dst[n++] = fp32_to_bf16(strtof(tok, NULL));   
-        } else {
-            dst[n++].bits = (uint16_t)strtoul(tok, NULL, 16); 
+    char line[4096];
+    while (n < max_n && fgets(line, sizeof(line), fp)) {
+        char *c1 = strstr(line, "//");
+        if (c1) *c1 = '\0';
+        char *c2 = strchr(line, '#');
+        if (c2) *c2 = '\0';
+
+        char *p = line;
+        while (n < max_n) {
+            while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+            if (*p == '\0') break;
+
+            char *start = p;
+            while (*p && !isspace((unsigned char)*p) && *p != ',') p++;
+            char saved = *p;
+            *p = '\0';
+
+            if (is_hex_bf16_token(start)) {
+                dst[n++].bits = (uint16_t)strtoul(start, NULL, 16);
+            } else {
+                dst[n++] = fp32_to_bf16(strtof(start, NULL));
+            }
+
+            if (saved == '\0') break;
+            p++;
         }
     }
+
     fclose(fp);
     return n;
 }
 
-int main()
+static void make_test_name(const char *dir, char *out, size_t out_sz)
 {
-    const char *in_file  = "data/attn.hc_pre.y.txt";
-    const char *w_file   = "data/w_norm.txt";
-    const char *ref_file = "data/attn.norm.out.txt";
-    const char *out_file = "data/out_C.txt";
+    size_t len = strlen(dir);
+    while (len > 0 && (dir[len - 1] == '/' || dir[len - 1] == '\\')) len--;
 
-    long all = (long)N_TOKEN * D_MODEL;
-
-    // Doc du lieu 
-    if (load_hex(in_file, (bf16 *)RAB.i_x_A, all) < all ||
-        load_hex(ref_file, (bf16 *)golden, all) < all) {
-        printf("Loi file input\n");
-        return 1;
+    const char *base = dir;
+    for (size_t i = 0; i < len; i++) {
+        if (dir[i] == '/' || dir[i] == '\\') base = dir + i + 1;
     }
+    size_t blen = (size_t)((dir + len) - base);
+
+    if (blen == 0 || (blen == 1 && base[0] == '.') ||
+        (blen == 4 && strncmp(base, "data", 4) == 0)) {
+        snprintf(out, out_sz, "attn.norm.out");
+    } else {
+        snprintf(out, out_sz, "%.*s_attn.norm.out", (int)blen, base);
+    }
+}
+
+static int run_layer(
+    const char *in_file,
+    const char *w_file,
+    const char *ref_file,
+    const char *out_file,
+    const char *test_name,
+    long *out_mismatch,
+    long *out_samples
+)
+{
+    long max_all = (long)N_TOKEN * D_MODEL;
+
+    long n_in  = load_hex(in_file, (bf16 *)RAB.i_x_A, max_all);
+    long n_ref = load_hex(ref_file, (bf16 *)golden, max_all);
+    if (n_in <= 0 || n_ref <= 0 || n_in != n_ref || (n_in % D_MODEL) != 0) {
+        fprintf(stderr, "Loi file input/golden: %s (%ld), %s (%ld)\n",
+                in_file, n_in, ref_file, n_ref);
+        if (out_mismatch) *out_mismatch = max_all;
+        if (out_samples)  *out_samples  = max_all;
+        printf("TEST %s FAIL mismatches=%ld samples=%ld\n",
+               test_name, max_all, max_all);
+        return 0;
+    }
+
+    long all = n_in;
+    int n_tok = (int)(all / D_MODEL);
 
     long nw = load_hex(w_file, (bf16 *)WTB.w_norm, all);
     if (nw == D_MODEL) {
-        for (int t = 1; t < N_TOKEN; t++)
-            memcpy(WTB.w_norm[t], WTB.w_norm[0], sizeof WTB.w_norm[0]);
+        for (int t = 1; t < n_tok; t++) {
+            memcpy(WTB.w_norm[t], WTB.w_norm[0], sizeof(WTB.w_norm[0]));
+        }
     } else if (nw < all) {
-        printf("Loi file w_norm\n");
-        return 1;
-    } 
+        fprintf(stderr, "Loi file w_norm (%s): doc duoc %ld gia tri (can %d hoac %ld)\n",
+                w_file, nw, D_MODEL, all);
+        if (out_mismatch) *out_mismatch = all;
+        if (out_samples)  *out_samples  = all;
+        printf("TEST %s FAIL mismatches=%ld samples=%ld\n",
+               test_name, all, all);
+        return 0;
+    }
 
-    // Chay RMsnorm 
+    /* Chay khoi RMSnorm: Cast_fp32 -> RMSnorm -> Element-wise Multiply */
     REG.norm_eps = NORM_EPS;
-    for (int t = 0; t < N_TOKEN; t++) {
+    for (int t = 0; t < n_tok; t++) {
         load_local_w_norm(&WTB, &REG, t);
         load_local_i_x_A(&RAB, &REG, t);
         rmsnorm(&REG);
         store_o_nx(&RAB, &REG, t);
     }
 
-    // So sanh golden 
-    long exact = 0;
-    for (int t = 0; t < N_TOKEN; t++) {
+    /* Ghi ket qua output cua code C ra out_C.txt */
+    FILE *fo = fopen(out_file, "w");
+    if (!fo) {
+        perror(out_file);
+        return 0;
+    }
+    for (int t = 0; t < n_tok; t++) {
         for (int j = 0; j < D_MODEL; j++) {
-            float val_c = bf16_to_fp32(RAB.o_nx[t][j]);
-            float val_g = bf16_to_fp32(golden[t][j]);
-                if (fabsf(val_c - val_g) <= 1e-5f) {
-                    exact++; 
-                }
+            fprintf(fo, "%04x\n", RAB.o_nx[t][j].bits);
+        }
+    }
+    fclose(fo);
+
+    /* So sanh voi golden */
+    double sum_g2 = 0.0;
+    long n_g = 0;
+    for (int t = 0; t < n_tok; t++) {
+        for (int j = 0; j < D_MODEL; j++) {
+            double val_g = (double)bf16_to_fp32(golden[t][j]);
+            if (isfinite(val_g)) {
+                sum_g2 += val_g * val_g;
+                n_g++;
+            }
+        }
+    }
+    double rms_g = (n_g > 0) ? sqrt(sum_g2 / (double)n_g) : 0.0;
+    double atol  = 1e-3 * rms_g;
+    double rtol  = 1.0 / 64.0; /* 2^-6 (~2 ulp BF16) */
+
+    long exact = 0, mismatch = 0, nonfin = 0, n_valid = 0;
+    double sum_e2 = 0.0;
+    for (int t = 0; t < n_tok; t++) {
+        for (int j = 0; j < D_MODEL; j++) {
+            if (RAB.o_nx[t][j].bits == golden[t][j].bits) {
+                exact++;
+            }
+
+            double val_c = (double)bf16_to_fp32(RAB.o_nx[t][j]);
+            double val_g = (double)bf16_to_fp32(golden[t][j]);
+            if (!isfinite(val_c) || !isfinite(val_g)) {
+                nonfin++;
+                mismatch++;
+                continue;
+            }
+
+            double err = fabs(val_c - val_g);
+            double tol = atol + rtol * fabs(val_g);
+            sum_e2 += err * err;
+            n_valid++;
+
+            if (err > tol) {
+                mismatch++;
+            }
         }
     }
 
+    double mismatch_pct = 100.0 * (double)mismatch / (double)all;
+    double rmse = (n_valid > 0) ? sqrt(sum_e2 / (double)n_valid) : 0.0;
+    double rmse_rms;
+    if (nonfin > 0) {
+        rmse_rms = NAN;
+    } else if (rms_g > 0.0) {
+        rmse_rms = rmse / rms_g;
+    } else {
+        rmse_rms = (rmse == 0.0) ? 0.0 : INFINITY;
+    }
+
+    int pass = (nonfin == 0)
+            && ((long long)mismatch * 100LL <= (long long)all)
+            && (rmse_rms <= 1e-2);
+
+    printf("Output C      : %s\n", out_file);
     printf("So sanh %ld phan tu:\n", all);
-    printf("Khop : %ld (%.2f%%)\n", exact, 100.0 * exact / all);
+    printf("Khop bit      : %ld (%.4f%%)\n", exact, 100.0 * (double)exact / (double)all);
+    printf("Mismatch      : %ld (%.4f%%)\n", mismatch, mismatch_pct);
+    printf("TEST %s %s mismatches=%ld samples=%ld\n",
+           test_name, pass ? "PASS" : "FAIL", mismatch, all);
 
-    // Ghi ket qua ra file
-    FILE *fo = fopen(out_file, "w");
-    if (!fo) { perror(out_file); return 1; }
-    for (int t = 0; t < N_TOKEN; t++)
-        for (int j = 0; j < D_MODEL; j++)
-            fprintf(fo, "%04x\n", RAB.o_nx[t][j].bits);
-    fclose(fo);
+    if (out_mismatch) *out_mismatch = mismatch;
+    if (out_samples)  *out_samples  = all;
+    return pass;
+}
 
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "--all") == 0) {
+        const char *root = (argc >= 3) ? argv[2] : "golden_RMSnorm";
+        int found = 0;
+        int all_pass = 1;
+        long total_mismatch = 0;
+        long total_samples = 0;
+
+        for (int l = 0; l < 100; l++) {
+            char dir[256], in_file[320], ref_file[320], w_file[320], out_file[320], tname[128];
+            snprintf(dir, sizeof(dir), "%s/layer_%02d", root, l);
+            snprintf(in_file, sizeof(in_file), "%s/attn.hc_pre.y.txt", dir);
+            if (!file_exists(in_file)) continue;
+
+            found++;
+            snprintf(ref_file, sizeof(ref_file), "%s/attn.norm.out.txt", dir);
+            snprintf(w_file, sizeof(w_file), "%s/w_norm.txt", dir);
+            snprintf(out_file, sizeof(out_file), "%s/out_C.txt", dir);
+            make_test_name(dir, tname, sizeof(tname));
+
+            if (!file_exists(w_file)) {
+                fprintf(stderr,
+                        "\n[%s] Thieu file trong so: %s\n"
+                        "Moi layer co w_norm rieng (layers.%d.attn_norm.weight).\n"
+                        "Hay dung tools/golden_tools.py de trich w_norm.txt cho layer_%02d!\n",
+                        dir, w_file, l, l);
+                long expected = (long)N_TOKEN * D_MODEL;
+                printf("TEST %s FAIL mismatches=%ld samples=%ld\n", tname, expected, expected);
+                total_mismatch += expected;
+                total_samples += expected;
+                all_pass = 0;
+                continue;
+            }
+
+            printf("\n=== %s ===\n", dir);
+            long mm = 0, sm = 0;
+            int ok = run_layer(in_file, w_file, ref_file, out_file, tname, &mm, &sm);
+            total_mismatch += mm;
+            total_samples += sm;
+            if (!ok) all_pass = 0;
+        }
+
+        if (found == 0) {
+            fprintf(stderr, "Khong tim thay layer_XX trong thu muc: %s\n", root);
+            return 1;
+        }
+
+        printf("\nTEST rmsnorm_all %s mismatches=%ld samples=%ld\n",
+               all_pass ? "PASS" : "FAIL", total_mismatch, total_samples);
+        return all_pass ? 0 : 1;
+    }
+
+    const char *dir = (argc >= 2) ? argv[1] : "golden_RMSnorm/layer_00";
+    char in_file[320], ref_file[320], w_file[320], out_file[320], tname[128];
+
+    snprintf(in_file, sizeof(in_file), "%s/attn.hc_pre.y.txt", dir);
+    snprintf(ref_file, sizeof(ref_file), "%s/attn.norm.out.txt", dir);
+    make_test_name(dir, tname, sizeof(tname));
+
+    if (argc >= 3) {
+        snprintf(w_file, sizeof(w_file), "%s", argv[2]);
+    } else {
+        snprintf(w_file, sizeof(w_file), "%s/w_norm.txt", dir);
+        if (!file_exists(w_file) && strcmp(dir, "golden_RMSnorm/layer_00") == 0 &&
+            file_exists("data/w_norm.txt")) {
+            snprintf(w_file, sizeof(w_file), "data/w_norm.txt");
+        }
+    }
+
+    if (argc >= 4) {
+        snprintf(out_file, sizeof(out_file), "%s", argv[3]);
+    } else {
+        snprintf(out_file, sizeof(out_file), "%s/out_C.txt", dir);
+    }
+
+    if (!file_exists(w_file)) {
+        fprintf(stderr,
+                "Thieu file trong so: %s\n"
+                "Moi layer co w_norm (input_layernorm.weight) rieng, khong dung chung w_norm cua layer_00.\n"
+                "Cach dung: %s <thu_muc_layer> [w_norm.txt] [out_C.txt]\n"
+                "Hoac chay tat ca: %s --all [golden_RMSnorm]\n",
+                w_file, argv[0], argv[0]);
+        return 1;
+    }
+
+    int pass = run_layer(in_file, w_file, ref_file, out_file, tname, NULL, NULL);
+    return pass ? 0 : 1;
 }

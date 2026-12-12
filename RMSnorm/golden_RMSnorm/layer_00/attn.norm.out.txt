@@ -1,3 +1,4 @@
+// prefill/attn.norm.out shape=(4, 256, 4096) dtype=bfloat16 row-major
 bc95
 bb6b
 3c9d

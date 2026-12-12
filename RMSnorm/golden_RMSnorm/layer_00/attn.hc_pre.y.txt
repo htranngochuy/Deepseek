@@ -1,4 +1,4 @@
-
+// prefill/attn.hc_pre.y shape=(4, 256, 4096) dtype=bfloat16 row-major
 bedc
 bda3
 3ecf

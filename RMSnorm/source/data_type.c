@@ -11,20 +11,17 @@ float bf16_to_fp32(bf16 b) {
 }
  
 
-bf16 fp32_to_bf16(float f)
+   bf16 fp32_to_bf16(float f)
 {
-    /*uint32_t fp32_bits;
-    memcpy(&fp32_bits, &f, sizeof(fp32_bits));
-    uint16_t sign = (fp32_bits & 0x80000000u) >> 16;      
-    uint16_t expo = (fp32_bits & 0x7F800000u) >> 16;      
-    uint16_t mant = (fp32_bits & 0x007F0000u) >> 16;      
-    bf16 b = { (uint16_t)(sign | expo | mant) }; */ 
     uint32_t u;
-    memcpy(&u, &f, sizeof u);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u)           
-        u |= 0x00400000u;
-    else
-        u += 0x7FFFu + ((u >> 16) & 1u);           
-    bf16 b = { (uint16_t)(u >> 16) }; 
+    memcpy(&u, &f, sizeof(u));
+    bf16 b;
+    if (((u & 0x7F800000u) >> 23) == 255u) {
+        b.bits = (uint16_t)((u >> 16) | !!(u & 0x007FFFFFu));
+    } else {
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        b.bits = (uint16_t)(u >> 16);
+    }
     return b;
 }
+

@@ -7,9 +7,9 @@ void load_local_i_x_A(
     int token_id
 ) {
     memcpy(
-        registers->local_i_x_A, 
+        registers->local_i_x_A[0],
         RAB->i_x_A[token_id], 
-        sizeof(registers->local_i_x_A));
+        sizeof(RAB->i_x_A[token_id]));
 }
 
 void load_local_w_norm(
@@ -18,7 +18,7 @@ void load_local_w_norm(
     int token_id 
 ) {
     memcpy(
-        registers->local_w_norm, 
+        registers->local_w_norm[0],
         WTB->w_norm[token_id], 
-        sizeof(registers->local_w_norm));
+        sizeof(WTB->w_norm[token_id]));
 }

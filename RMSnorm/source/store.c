@@ -8,6 +8,6 @@ void store_o_nx(
 ) {
     memcpy(
         RAB->o_nx[token_id],
-        registers->o_nx,  
+        registers->o_nx[0],
         sizeof(RAB->o_nx[token_id]));
-} 
+}
