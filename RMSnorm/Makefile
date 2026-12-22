@@ -24,7 +24,10 @@ run: $(TARGET)
 test: $(TARGET)
 	./$(TARGET) --all golden_RMSnorm
 
+tiling: $(TARGET)
+	./$(TARGET) --tiling golden_RMSnorm/$(LAYER)
+
 clean:
 	-$(CLEAN)
 
-.PHONY: all run test clean
+.PHONY: all run test tiling clean

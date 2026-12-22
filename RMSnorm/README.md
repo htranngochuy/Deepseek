@@ -92,6 +92,13 @@ File thực thi sẽ được tạo tại `test/app.exe`.
   mingw32-make test
   ```
 
+- **Chạy so sánh 7 phương án Tiling (DSE — đo thực tế SRAM, FP32 Ops, số lần gọi tính/đọc/ghi, MB DRAM và verify golden):**
+  ```powershell
+  mingw32-make tiling
+  # Hoặc chọn layer khác:
+  mingw32-make tiling LAYER=layer_02
+  ```
+
 - **Dọn file biên dịch để build sạch lại từ đầu:**
   ```powershell
   mingw32-make clean

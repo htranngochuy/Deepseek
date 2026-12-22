@@ -10,6 +10,7 @@
 #include "load.h"
 #include "store.h"
 #include "kernel.h"
+#include "tiling.h"
 
 static RAB_format RAB;
 static WTB_format WTB;
@@ -108,6 +109,162 @@ static void make_test_name(const char *dir, char *out, size_t out_sz)
     }
 }
 
+static int evaluate_golden(
+    int n_tok,
+    long *out_exact,
+    long *out_mismatch,
+    long *out_nonfin,
+    double *out_rmse_rms
+)
+{
+    long all = (long)n_tok * D_MODEL;
+    double sum_g2 = 0.0;
+    long n_g = 0;
+    for (int t = 0; t < n_tok; t++) {
+        for (int j = 0; j < D_MODEL; j++) {
+            double val_g = (double)bf16_to_fp32(golden[t][j]);
+            if (isfinite(val_g)) {
+                sum_g2 += val_g * val_g;
+                n_g++;
+            }
+        }
+    }
+    double rms_g = (n_g > 0) ? sqrt(sum_g2 / (double)n_g) : 0.0;
+    double atol  = 1e-3 * rms_g;
+    double rtol  = 1.0 / 64.0; /* 2^-6 (~2 ulp BF16) */
+
+    long exact = 0, mismatch = 0, nonfin = 0, n_valid = 0;
+    double sum_e2 = 0.0;
+    for (int t = 0; t < n_tok; t++) {
+        for (int j = 0; j < D_MODEL; j++) {
+            if (RAB.o_nx[t][j].bits == golden[t][j].bits) {
+                exact++;
+            }
+
+            double val_c = (double)bf16_to_fp32(RAB.o_nx[t][j]);
+            double val_g = (double)bf16_to_fp32(golden[t][j]);
+            if (!isfinite(val_c) || !isfinite(val_g)) {
+                nonfin++;
+                mismatch++;
+                continue;
+            }
+
+            double err = fabs(val_c - val_g);
+            double tol = atol + rtol * fabs(val_g);
+            sum_e2 += err * err;
+            n_valid++;
+
+            if (err > tol) {
+                mismatch++;
+            }
+        }
+    }
+
+    double rmse = (n_valid > 0) ? sqrt(sum_e2 / (double)n_valid) : 0.0;
+    double rmse_rms;
+    if (nonfin > 0) {
+        rmse_rms = NAN;
+    } else if (rms_g > 0.0) {
+        rmse_rms = rmse / rms_g;
+    } else {
+        rmse_rms = (rmse == 0.0) ? 0.0 : INFINITY;
+    }
+
+    int pass = (nonfin == 0)
+            && ((long long)mismatch * 100LL <= (long long)all)
+            && (rmse_rms <= 1e-2);
+
+    if (out_exact)    *out_exact    = exact;
+    if (out_mismatch) *out_mismatch = mismatch;
+    if (out_nonfin)   *out_nonfin   = nonfin;
+    if (out_rmse_rms) *out_rmse_rms = rmse_rms;
+    return pass;
+}
+
+static int run_tiling_dse(const char *dir)
+{
+    char in_file[320], ref_file[320], w_file[320];
+    snprintf(in_file,  sizeof(in_file),  "%s/attn.hc_pre.y.txt", dir);
+    snprintf(ref_file, sizeof(ref_file), "%s/attn.norm.out.txt", dir);
+    snprintf(w_file,   sizeof(w_file),   "%s/w_norm.txt", dir);
+
+    long max_all = (long)N_TOKEN * D_MODEL;
+    long n_in  = load_hex(in_file,  (bf16 *)RAB.i_x_A, max_all);
+    long n_ref = load_hex(ref_file, (bf16 *)golden,    max_all);
+    if (n_in <= 0 || n_ref <= 0 || n_in != n_ref || (n_in % D_MODEL) != 0) {
+        fprintf(stderr, "Loi file input/golden trong %s\n", dir);
+        return 0;
+    }
+
+    int n_tok = (int)(n_in / D_MODEL);
+    long nw = load_hex(w_file, (bf16 *)WTB.w_norm, n_in);
+    if (nw == D_MODEL) {
+        for (int t = 1; t < n_tok; t++) {
+            memcpy(WTB.w_norm[t], WTB.w_norm[0], sizeof(WTB.w_norm[0]));
+        }
+    } else if (nw < n_in) {
+        fprintf(stderr, "Thieu hoac loi file w_norm: %s\n", w_file);
+        return 0;
+    }
+
+    const TileConfig configs[] = {
+        { "A_NoTile_1024x4096",    n_tok, D_MODEL, 0, 1 },
+        { "B1_Tok1_NoReuseW",      1,     D_MODEL, 0, 0 },
+        { "B2_Tok1_ReuseW",        1,     D_MODEL, 0, 1 },
+        { "C_Tok16_ReuseW",        16,    D_MODEL, 0, 1 },
+        { "D_2D_1x256_1Pass",      1,     256,     0, 1 },
+        { "E1_2D_1x256_2Pass_W",   1,     256,     1, 1 },
+        { "E2_2D_1x256_2Pass_NoW", 1,     256,     1, 0 },
+    };
+    int n_cfg = (int)(sizeof(configs) / sizeof(configs[0]));
+
+    printf("=== SO SANH CAC PHUONG AN TILING RMSNORM (%s: %d x %d) ===\n",
+           dir, n_tok, D_MODEL);
+    printf("%-22s | %9s | %11s | %8s | %8s | %8s | %8s | %8s | %8s | %s\n",
+           "Phuong an", "SRAM(KB)", "FP32 Ops", "Compute", "ReadCall", "WrCall",
+           "Rd(MB)", "Wr(MB)", "Tot(MB)", "Verify");
+    printf("-----------------------+-----------+-------------+----------+----------+----------+----------+----------+----------+----------------\n");
+
+    const double MB = 1024.0 * 1024.0;
+    int all_pass = 1;
+    long total_mismatch = 0;
+    long total_samples = 0;
+
+    for (int i = 0; i < n_cfg; i++) {
+        PerfStats st;
+        memset(RAB.o_nx, 0, sizeof(RAB.o_nx));
+        run_rmsnorm_tiled(&RAB, &WTB, n_tok, NORM_EPS, &configs[i], &st);
+
+        long exact = 0, mismatch = 0, nonfin = 0;
+        double rmse_rms = 0.0;
+        int ok = evaluate_golden(n_tok, &exact, &mismatch, &nonfin, &rmse_rms);
+        if (!ok) all_pass = 0;
+        total_mismatch += mismatch;
+        total_samples  += n_in;
+
+        double sram_kb = (double)st.sram_bytes / 1024.0;
+        double rd_mb   = (double)st.bytes_read  / MB;
+        double wr_mb   = (double)st.bytes_write / MB;
+
+        printf("%-22s | %9.1f | %11lld | %8lld | %8lld | %8lld | %8.4f | %8.4f | %8.4f | %s (mm=%ld)\n",
+               configs[i].name,
+               sram_kb,
+               st.fp32_ops,
+               st.compute_calls,
+               st.read_calls,
+               st.write_calls,
+               rd_mb,
+               wr_mb,
+               rd_mb + wr_mb,
+               ok ? "PASS" : "FAIL",
+               mismatch);
+    }
+
+    printf("\nTEST rmsnorm_tiling_dse %s mismatches=%ld samples=%ld\n",
+           all_pass ? "PASS" : "FAIL", total_mismatch, total_samples);
+    return all_pass;
+}
+
 static int run_layer(
     const char *in_file,
     const char *w_file,
@@ -173,62 +330,10 @@ static int run_layer(
     fclose(fo);
 
     /* So sanh voi golden */
-    double sum_g2 = 0.0;
-    long n_g = 0;
-    for (int t = 0; t < n_tok; t++) {
-        for (int j = 0; j < D_MODEL; j++) {
-            double val_g = (double)bf16_to_fp32(golden[t][j]);
-            if (isfinite(val_g)) {
-                sum_g2 += val_g * val_g;
-                n_g++;
-            }
-        }
-    }
-    double rms_g = (n_g > 0) ? sqrt(sum_g2 / (double)n_g) : 0.0;
-    double atol  = 1e-3 * rms_g;
-    double rtol  = 1.0 / 64.0; /* 2^-6 (~2 ulp BF16) */
-
-    long exact = 0, mismatch = 0, nonfin = 0, n_valid = 0;
-    double sum_e2 = 0.0;
-    for (int t = 0; t < n_tok; t++) {
-        for (int j = 0; j < D_MODEL; j++) {
-            if (RAB.o_nx[t][j].bits == golden[t][j].bits) {
-                exact++;
-            }
-
-            double val_c = (double)bf16_to_fp32(RAB.o_nx[t][j]);
-            double val_g = (double)bf16_to_fp32(golden[t][j]);
-            if (!isfinite(val_c) || !isfinite(val_g)) {
-                nonfin++;
-                mismatch++;
-                continue;
-            }
-
-            double err = fabs(val_c - val_g);
-            double tol = atol + rtol * fabs(val_g);
-            sum_e2 += err * err;
-            n_valid++;
-
-            if (err > tol) {
-                mismatch++;
-            }
-        }
-    }
-
+    long exact = 0, mismatch = 0, nonfin = 0;
+    double rmse_rms = 0.0;
+    int pass = evaluate_golden(n_tok, &exact, &mismatch, &nonfin, &rmse_rms);
     double mismatch_pct = 100.0 * (double)mismatch / (double)all;
-    double rmse = (n_valid > 0) ? sqrt(sum_e2 / (double)n_valid) : 0.0;
-    double rmse_rms;
-    if (nonfin > 0) {
-        rmse_rms = NAN;
-    } else if (rms_g > 0.0) {
-        rmse_rms = rmse / rms_g;
-    } else {
-        rmse_rms = (rmse == 0.0) ? 0.0 : INFINITY;
-    }
-
-    int pass = (nonfin == 0)
-            && ((long long)mismatch * 100LL <= (long long)all)
-            && (rmse_rms <= 1e-2);
 
     printf("Output C      : %s\n", out_file);
     printf("So sanh %ld phan tu:\n", all);
@@ -244,6 +349,11 @@ static int run_layer(
 
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && strcmp(argv[1], "--tiling") == 0) {
+        const char *dir = (argc >= 3) ? argv[2] : "golden_RMSnorm/layer_00";
+        return run_tiling_dse(dir) ? 0 : 1;
+    }
+
     if (argc >= 2 && strcmp(argv[1], "--all") == 0) {
         const char *root = (argc >= 3) ? argv[2] : "golden_RMSnorm";
         int found = 0;
