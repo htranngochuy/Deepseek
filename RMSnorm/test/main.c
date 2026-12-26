@@ -47,7 +47,7 @@ static int is_hex_bf16_token(const char *tok)
     return 0;
 }
 
-/* Doc file golden (.txt hex BF16) hoac file weight (hex BF16 / float thap phan).
+/* Doc file golden 
  * Tu dong bo qua dong trong va chu thich bat dau bang '//' hoac '#'. */
 static long load_hex(const char *path, bf16 *dst, long max_n)
 {
@@ -208,17 +208,20 @@ static int run_tiling_dse(const char *dir)
     }
 
     const TileConfig configs[] = {
-        { "A_NoTile_1024x4096",    n_tok, D_MODEL, 0, 1 },
-        { "B1_Tok1_NoReuseW",      1,     D_MODEL, 0, 0 },
-        { "B2_Tok1_ReuseW",        1,     D_MODEL, 0, 1 },
-        { "C_Tok16_ReuseW",        16,    D_MODEL, 0, 1 },
-        { "D_2D_1x256_1Pass",      1,     256,     0, 1 },
-        { "E1_2D_1x256_2Pass_W",   1,     256,     1, 1 },
-        { "E2_2D_1x256_2Pass_NoW", 1,     256,     1, 0 },
+        { "1P_Ts1_Td64",    1,  64,   1 },
+        { "1P_Ts1_Td128",   1,  128,  1 },
+        { "1P_Ts1_Td256",   1,  256,  1 },
+        { "1P_Ts1_Td512",   1,  512,  1 },
+        { "1P_Ts1_Td4096",  1,  4096, 1 },
+        { "1P_Ts4_Td256",   4,  256,  1 },
+        { "1P_Ts16_Td256",  16, 256,  1 },
+        { "1P_Ts16_Td512",  16, 512,  1 },
+        { "1P_Ts64_Td256",  64, 256,  1 },
+        { "1P_Ts64_Td4096", 64, 4096, 1 },
     };
     int n_cfg = (int)(sizeof(configs) / sizeof(configs[0]));
 
-    printf("=== SO SANH CAC PHUONG AN TILING RMSNORM (%s: %d x %d) ===\n",
+    printf("=== SO SANH TILING 1-PASS + LINE BUFFER (%s: %d x %d) ===\n",
            dir, n_tok, D_MODEL);
     printf("%-22s | %9s | %11s | %8s | %8s | %8s | %8s | %8s | %8s | %s\n",
            "Phuong an", "SRAM(KB)", "FP32 Ops", "Compute", "ReadCall", "WrCall",
@@ -231,7 +234,8 @@ static int run_tiling_dse(const char *dir)
     long total_samples = 0;
 
     for (int i = 0; i < n_cfg; i++) {
-        PerfStats st;
+        Unit st;
+        memset(&st, 0, sizeof(st));
         memset(RAB.o_nx, 0, sizeof(RAB.o_nx));
         run_rmsnorm_tiled(&RAB, &WTB, n_tok, NORM_EPS, &configs[i], &st);
 
