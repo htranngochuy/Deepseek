@@ -145,7 +145,7 @@ File thực thi được tạo tại `test/app.exe`.
 TEST rmsnorm_all PASS mismatches=0 samples=20971520
 ```
 
-### Kết quả Khảo sát Tiling 1-Pass + Line Buffer (`mingw32-make tiling`, `layer_00`: `1024 x 4096`)
+### Kết quả Khảo sát (`mingw32-make tiling`, `layer_00`: `1024 x 4096`)
 
 | Cấu hình | SRAM (KB) | FP32 Ops | Compute Calls | DMA Read | DMA Write | DRAM Đọc (MB) | DRAM Ghi (MB) | Tổng DRAM (MB) | Verify |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
